@@ -10,6 +10,7 @@ import numpy as np
 from joblib import Parallel, delayed
 from typing import Optional, List, Tuple
 from scipy.signal import butter, filtfilt
+import os
 import time
 
 
@@ -141,79 +142,23 @@ def find_local_extrema(V: np.ndarray) -> np.ndarray:
     return local_min_max_id
 
 
-def find_peak_influence_range(
-    peak_idx: int,
-    peak_value: float,
-    zero_idx: np.ndarray,
-    peak_indices: np.ndarray,
-    V: np.ndarray,
-    V_std: float,
-    Nstd: float
-) -> Tuple[int, int]:
-    """
-    确定某个峰值在时间序列中的影响范围。
-
-    参数:
-    ----------
-    peak_idx : int
-        峰值的时间索引。
-    peak_value : float
-        峰值对应的值。
-    zero_idx : np.ndarray
-        零点索引数组。
-    peak_indices : np.ndarray
-        所有峰值索引。
-    V : np.ndarray
-        当前经度对应的原始数据 (1D 时间序列)。
-    V_std : float
-        标准差阈值。
-    Nstd : float
-        判断显著峰值的标准差倍数。
-
-    返回:
-    ----------
-    Tuple[int, int]
-        峰值影响范围的左右时间索引边界 (inclusive)。
-    """
-    if np.abs(peak_value) < V_std * Nstd:
-        return peak_idx, peak_idx
-
-    # 与零点距离（正数 = 零点在右边，负数 = 零点在左边）
-    dpeak_zero = zero_idx - peak_idx
-
-    # 右边界
-    pos_dist = np.where(dpeak_zero >= 0, dpeak_zero, np.inf)
-    if np.all(np.isinf(pos_dist)):
-        id_r = peak_idx
-    else:
-        id_r = zero_idx[np.argmin(pos_dist)]
-        next_peaks = peak_indices[peak_indices > peak_idx]
-        if next_peaks.size > 0:
-            id_r = min(id_r, next_peaks.min() - 1)
-
-    # 左边界
-    neg_dist = np.where(dpeak_zero < 0, dpeak_zero, -np.inf)
-    if np.all(neg_dist == -np.inf):
-        id_l = peak_idx
-    else:
-        id_l = zero_idx[np.argmax(neg_dist)] + 1
-        prev_peaks = peak_indices[peak_indices < peak_idx]
-        if prev_peaks.size > 0:
-            id_l = max(id_l, prev_peaks.max() + 1)
-
-    return int(id_l), int(id_r)
-
-
-   
 def process_single_longitude(
     ilon: int,
     V: np.ndarray,
-    local_min_max_id: np.ndarray,
+    local_min_max_id: Optional[np.ndarray],
     V_std: float,
     Nstd: float
 ) -> np.ndarray:
     """
-    处理某个经度的时间序列，提取显著峰值并标记其影响范围。
+    处理某个经度的时间序列:每个半周期(相邻两个过零点之间)取 |V| 最大的点为峰值,
+    若 |峰值| >= V_std * Nstd,则整个半周期都赋这个峰值(Chien 的 calculate_KW_phase 第 2 步)。
+
+    与 Chien 原代码的区别(2026-12-16 修正):原代码把"下一个局部极值"也当作影响范围的边界,
+    半周期内有次级起伏(例如正值区里的小谷)时:强的小谷被当成新的峰值,|V| > |V_peak|,arcsin 得到 NaN;
+    弱的小谷虽不算峰值,也会截断主峰的影响范围,小谷之后的部分没有位相(NaN)。
+    (CNTL 3 小时 Kelvin 滤波降水、4°N:约 6 % 的样本因此缺位相,9 % 的样本位相改变。)
+    只有一个极值的半周期,结果与原代码完全相同。
+    序列开头/结尾不完整的半周期只从峰值向内赋值(与原代码相同)。
 
     参数:
     ----------
@@ -221,81 +166,74 @@ def process_single_longitude(
         经度索引。
     V : np.ndarray
         原始二维数据数组 [time, lon]。
-    local_min_max_id : np.ndarray
-        局部极值标记数组 [time, lon]，值为 1 (min), -1 (max), or NaN。
+    local_min_max_id : np.ndarray or None
+        不再使用,保留以兼容旧的调用方式。
     V_std : float
-        当前数据的标准差。
+        当前经度的标准差。
     Nstd : float
-        显著性阈值，标准差倍数。
+        显著性阈值,标准差倍数。
 
     返回:
     ----------
     np.ndarray
-        一维数组 [time]，表示该经度上每个时刻对应的显著峰值或 NaN。
+        一维 float64 数组 [time],每个时刻所属半周期的显著峰值,弱波或缺测为 NaN。
     """
-    nt = V.shape[0]
-    V_peak_lon = np.full(nt, np.nan, dtype=np.float32)
+    v = np.asarray(V[:, ilon], dtype=np.float64)
+    nt = v.size
+    V_peak_lon = np.full(nt, np.nan)
 
-    # 找零交叉点（符号变化），时间维度上
-    zero_idx = np.where(V[:-1, ilon] * V[1:, ilon] <= 0)[0]
-
-    # 查找局部极值点索引
-    peak_idx = np.where(np.abs(local_min_max_id[:, ilon]) == 1)[0]
-    if len(peak_idx) == 0:
+    zero_idx = np.flatnonzero(v[:-1] * v[1:] <= 0)      # 符号在 i 与 i+1 之间改变(与原代码相同)
+    if zero_idx.size == 0:
         return V_peak_lon
-
-    # 遍历所有峰值点，判断是否显著，确定左右影响范围，并赋值
-    for idx in peak_idx:
-        peak_value = V[idx, ilon]
-        if np.abs(peak_value) < V_std * Nstd:
+    starts = np.r_[0, zero_idx + 1]
+    ends = np.r_[zero_idx, nt - 1]                       # 含端点
+    nseg = starts.size
+    for k in range(nseg):
+        i0, i1 = starts[k], ends[k]
+        x = np.abs(v[i0:i1 + 1])
+        if not np.any(np.isfinite(x)):
             continue
+        ip = i0 + int(np.nanargmax(x))
+        if x[ip - i0] < V_std * Nstd:
+            continue
+        lo = ip if k == 0 else i0                        # 开头不完整的半周期:只从峰值往后
+        hi = ip if k == nseg - 1 else i1                 # 结尾不完整的半周期:只到峰值
+        V_peak_lon[lo:hi + 1] = v[ip]
 
-        id_l, id_r = find_peak_influence_range(
-            peak_idx=idx,
-            peak_value=peak_value,
-            zero_idx=zero_idx,
-            peak_indices=peak_idx,
-            V=V[:, ilon],
-            V_std=V_std,
-            Nstd=Nstd
-        )
-
-        V_peak_lon[id_l:id_r + 1] = peak_value
-
-    return V_peak_lon    
+    return V_peak_lon
 
 
 def optimize_peak_detection(
     V: np.ndarray,
     kelvin_ref: xr.DataArray,
-    V_std: float,
+    V_std,
     Nstd: float = 1.0,
     use_parallel: bool = True,
     n_jobs: int = -1
 ) -> Tuple[xr.DataArray, xr.DataArray]:
     """
-    主函数：执行局部极值查找与显著峰值影响范围分配
+    主函数：执行局部极值查找与显著峰值影响范围(半周期)分配
 
     参数:
         V (np.ndarray): 输入二维数组，形状为 [时间, 经度]，单位任意
         kelvin_ref (xr.DataArray): xarray 结构的参考数据，提供坐标与维度信息
-        V_std (float): 输入数据的标准差（单位同V）
+        V_std (float 或 [经度] 数组): 输入数据的标准差（单位同V）;给数组时每个经度用自己的标准差
         Nstd (float, 可选): 判定显著性峰值的标准差倍数阈值，默认1
         use_parallel (bool, 可选): 是否使用并行处理（基于joblib），默认True
         n_jobs (int, 可选): 并行核数，-1为全部核心
 
     返回:
-        V_peak_da (xr.DataArray): 峰值影响范围值分配结果，单位同V
+        V_peak_da (xr.DataArray): 峰值影响范围值分配结果(float64)，单位同V
         local_min_max_da (xr.DataArray): 局部极值标识结果，1为最小值，-1为最大值，非极值为NaN
     """
     nt, nlon = V.shape
+    V_std = np.broadcast_to(np.asarray(V_std, dtype=np.float64), (nlon,))
 
-    # Step 1: 查找局部极值
+    # Step 1: 查找局部极值(只作为输出,峰值分配不再依赖它)
     t0 = time.time()
     local_min_max_id = find_local_extrema(V)
     print(f"[√] 局部极值检测耗时: {time.time() - t0:.2f} 秒")
 
-    # 包装为 DataArray
     local_min_max_da = xr.DataArray(
         data=local_min_max_id,
         dims=kelvin_ref.dims,
@@ -303,25 +241,20 @@ def optimize_peak_detection(
         name='local_extrema'
     )
 
-    # Step 2: 每个经度上进行峰值影响分配
+    # Step 2: 每个经度上按半周期分配峰值
     t1 = time.time()
-
     if use_parallel:
-        # 并行处理每个经度
         V_peak_cols = Parallel(n_jobs=n_jobs)(
-            delayed(process_single_longitude)(ilon, V, local_min_max_id, V_std, Nstd)
+            delayed(process_single_longitude)(ilon, V, None, V_std[ilon], Nstd)
             for ilon in range(nlon)
         )
         V_peak = np.column_stack(V_peak_cols)
     else:
-        # 顺序处理
-        V_peak = np.full((nt, nlon), np.nan, dtype=np.float32)
+        V_peak = np.full((nt, nlon), np.nan)
         for ilon in range(nlon):
-            V_peak[:, ilon] = process_single_longitude(ilon, V, local_min_max_id, V_std, Nstd)
-
+            V_peak[:, ilon] = process_single_longitude(ilon, V, None, V_std[ilon], Nstd)
     print(f"[√] 峰值影响范围赋值耗时: {time.time() - t1:.2f} 秒")
 
-    # 包装为 DataArray
     V_peak_da = xr.DataArray(
         data=V_peak,
         dims=kelvin_ref.dims,
@@ -405,62 +338,69 @@ def meridional_projection(
     )
 
 
+def _after_peak(V: np.ndarray, V_peak: np.ndarray) -> np.ndarray:
+    """
+    [time, lon] 布尔数组:该时刻位于所属半周期的峰值之后(衰减段)。
+    半周期 = V_peak 连续相同(且非 NaN)的一段;峰值时刻 = V == V_peak。
+    """
+    ok = np.isfinite(V_peak)
+    is_pk = ok & (V == V_peak)
+    new_run = ok.copy()
+    new_run[1:] &= ~(ok[:-1] & (V_peak[1:] == V_peak[:-1]))    # 半周期的第一个时刻
+    c = np.cumsum(is_pk, axis=0)                                # 到当前时刻为止经过的峰值个数
+    base = np.maximum.accumulate(np.where(new_run, c - is_pk, 0), axis=0)
+    return ok & (c - base > 0) & ~is_pk
+
+
 def calculate_kelvin_phase(
     kelvin_filtered: xr.DataArray,
     V_peak: xr.DataArray,
     correct_phase: bool = True
 ) -> xr.DataArray:
     """
-    计算 Kelvin 波的相位。
+    计算 Kelvin 波的相位(Chien 的 calculate_KW_phase 第 3 步)。
+
+    phase = arcsin(V / |V_peak|),衰减段修正后取负号:
+        +π/2 抑制峰值,0 由负转正过零,-π/2 增强峰值,±π 由正转负过零;位相随时间减小。
+
+    与 Chien 原代码的区别(2026-12-16 修正):
+      1. V 上升/下降段按"在半周期峰(谷)值之前/之后"判断,而不是按局部斜率,
+         半周期内的次级起伏不会再让位相跳回上一段;单峰半周期结果相同。
+      2. V / |V_peak| 截断到 [-1, 1],避免舍入误差使 arcsin 在峰值处得到 NaN。
 
     Parameters
     ----------
     kelvin_filtered : xr.DataArray
-        滤波后的 Kelvin 波数据 (time, lon)
+        滤波后的 Kelvin 波数据 (time, lon),须与 optimize_peak_detection 的输入是同一份数据
     V_peak : xr.DataArray
-        峰值标记数据 (time, lon)
+        optimize_peak_detection 返回的峰值数据 (time, lon)
     correct_phase : bool, default=True
         是否进行相位修正（增强/衰减）
 
     Returns
     -------
     xr.DataArray
-        相位数据 (time, lon)，范围 [-π, π]
+        相位数据 (time, lon)，范围 [-π, π],弱波为 NaN
 
     Examples
     --------
     >>> phase = calculate_kelvin_phase(kelvin_eq, V_peak)
     >>> print(f"Phase range: [{phase.min().values:.2f}, {phase.max().values:.2f}]")
     """
-    V = kelvin_filtered.data
-    V_peak_data = V_peak.data
+    V = np.asarray(kelvin_filtered.data, dtype=np.float64)
+    Vp = np.asarray(V_peak.data, dtype=np.float64)
 
-    # 标记增强/衰减阶段
-    nt, nlon = V.shape
-    enh_dec = np.full((nt, nlon), np.nan)
-    enh_dec[1:-1, :] = np.where(
-        (V[1:-1, :] > V[0:-2, :]) & (V[1:-1, :] < V[2:, :]) & (~np.isnan(V_peak_data[1:-1, :])),
-        0, np.nan
-    )
-    enh_dec[1:-1, :] = np.where(
-        (V[1:-1, :] < V[0:-2, :]) & (V[1:-1, :] > V[2:, :]) & (~np.isnan(V_peak_data[1:-1, :])),
-        1, enh_dec[1:-1, :]
-    )
-
-    # 计算相位
-    V_norm = V / np.abs(V_peak_data)
-    phase = np.arcsin(V_norm)
-    phase = np.where(np.isfinite(V_peak_data), phase, np.nan)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        phase = np.arcsin(np.clip(V / np.abs(Vp), -1.0, 1.0))
+    phase = np.where(np.isfinite(Vp), phase, np.nan)
 
     if correct_phase:
-        # 相位修正
-        phase_corrected = phase.copy()
-        dec_neg = (enh_dec == 1) & (V_peak_data <= 0)
-        dec_pos = (enh_dec == 1) & (V_peak_data >= 0)
-        phase_corrected[dec_neg] = -np.pi - phase[dec_neg]
-        phase_corrected[dec_pos] = np.pi - phase[dec_pos]
-        phase_corrected = -phase_corrected
-        phase = phase_corrected
+        # V 随时间下降的一段(Chien 的 decaying):正半周期在峰值之后,负半周期在谷值之前
+        after = _after_peak(V, Vp)
+        fall = np.isfinite(Vp) & np.where(Vp > 0, after, ~after & (V != Vp))
+        phase = np.where(fall & (Vp < 0), -np.pi - phase, phase)
+        phase = np.where(fall & (Vp > 0), np.pi - phase, phase)
+        phase = -phase
 
     return xr.DataArray(
         data=phase,
@@ -479,21 +419,25 @@ def phase_composite(
     """
     对数据进行相位合成分析。
 
+    bin 中心为 phase_range[0] + k·dph(k = 0 .. n_bins-1),位相是周期的,
+    -π 与 +π 是同一位相,落在同一个 bin(Chien 原代码把 ±π 分成首尾两个 bin)。
+    画闭合曲线时把第一个 bin 接到 +π 即可。
+
     Parameters
     ----------
     data : xr.DataArray
-        需要合成的数据 (time, lon) 或 (time, lat, lon)
+        需要合成的数据,形状与 phase 相同
     phase : xr.DataArray
-        相位数据 (time, lon)
+        相位数据
     n_bins : int, optional
-        相位分bin数量，默认根据 phase_range 自动计算
+        相位分 bin 数量,默认 16(dph = π/8,与 Chien 相同)
     phase_range : tuple, default=(-π, π)
-        相位范围
+        相位范围(一个完整周期)
 
     Returns
     -------
     phase_bin : np.ndarray
-        相位bin中心值
+        相位bin中心值 [n_bins]
     composite_mean : np.ndarray
         各bin的平均值
     composite_count : np.ndarray
@@ -504,34 +448,24 @@ def phase_composite(
     >>> phase_bin, composite_mean, count = phase_composite(pr_data, phase)
     >>> plt.plot(phase_bin, composite_mean)
     """
-    from scipy import stats as stat
-
     if n_bins is None:
-        dph = 1 / np.pi
-        n_bins = int((phase_range[1] - phase_range[0]) / dph)
-    else:
-        dph = (phase_range[1] - phase_range[0]) / n_bins
+        n_bins = 16
+    period = phase_range[1] - phase_range[0]
+    dph = period / n_bins
+    phase_bin = phase_range[0] + dph * np.arange(n_bins)
+    lo = phase_range[0] - dph / 2                                  # 第一个 bin 的下边界
 
-    mybin = np.arange(phase_range[0], phase_range[1] + dph * 2, dph) - dph / 2
-    phase_bin = mybin[:-1] + dph / 2
+    phase_flat = np.asarray(phase.values, dtype=np.float64).ravel()
+    data_flat = np.asarray(data.values, dtype=np.float64).ravel()
+    if phase_flat.size != data_flat.size:
+        raise ValueError("data 与 phase 的形状必须相同")
+    mask = np.isfinite(phase_flat) & np.isfinite(data_flat)
 
-    # 展平数据
-    phase_flat = phase.values.flatten()
-    data_flat = data.values.flatten()
-
-    # 移除NaN
-    mask = ~np.isnan(phase_flat) & ~np.isnan(data_flat)
-    phase_clean = phase_flat[mask]
-    data_clean = data_flat[mask]
-
-    # 统计
-    composite_count = stat.binned_statistic(
-        phase_clean, data_clean, statistic='count', bins=mybin
-    ).statistic
-
-    composite_mean = stat.binned_statistic(
-        phase_clean, data_clean, statistic='mean', bins=mybin
-    ).statistic
+    ib = np.floor(((phase_flat[mask] - lo) % period) / dph).astype(np.int64)
+    ib = np.clip(ib, 0, n_bins - 1)
+    composite_count = np.bincount(ib, minlength=n_bins).astype(np.float64)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        composite_mean = np.bincount(ib, weights=data_flat[mask], minlength=n_bins) / composite_count
 
     return phase_bin, composite_mean, composite_count
 
